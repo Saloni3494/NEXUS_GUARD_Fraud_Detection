@@ -34,7 +34,7 @@
 
 - [The Scalability Problem](#-the-scalability-problem)
 - [Multi-Tier Defense Strategy](#-multi-tier-defense-strategy)
-- [GNN Performance Metrics](#-gnn-performance-metrics)
+- [GNN Performance Metrics (`MuleHunter-V5`)](#-gnn-performance-metrics-mulehunter-v5)
 - [System Architecture](#-system-architecture)
 - [Machine Learning Breakdown](#-machine-learning-breakdown)
 - [Security Foundations](#-security-foundations)
@@ -103,33 +103,42 @@ NexusGuard shifts the perspective from *"Is this individual transaction suspicio
 
 ---
 
-## ✅ GNN Performance Metrics
+## 📊 GNN Performance Metrics (`MuleHunter-V5`)
 
-> Built and evaluated using the official **Bank of India `DataSet.csv`**, featuring 9,082 fully mapped accounts · CPU-efficient · No GPU required
+> Recorded in [`Model/shared-data/eval_report.json`](Model/shared-data/eval_report.json) and [`Model/shared-data/model_meta.json`](Model/shared-data/model_meta.json) · Bank of India `DataSet.csv` (9,082 accounts, 3,924 features) · CPU-only
+
+**Test Set — Optimal Validation Threshold (`0.6949`)** (`n = 1,817`: `1,801` safe, `16` fraud):
 
 ```text
 ┌──────────────────┬──────────────────┬──────────────────┬──────────────────┐
 │    AUC-ROC       │    F1 Score      │    Precision     │    Recall        │
-│    0.9850        │    0.8500        │    0.8550        │    0.8450        │
-│  ✅ > 0.90       │  ✅ > 0.80       │  Low False Pos   │  High Detection  │
+│    0.9524        │    0.3043        │    0.2333        │    0.4375        │
+│  Strong ranking  │  Severe imbal.   │  7 / 30 flagged  │  7 / 16 caught   │
 ├──────────────────┼──────────────────┼──────────────────┼──────────────────┤
-│  Response Time   │  Ring Discovery  │  Feature Space   │  Training Time   │
-│  < 50ms P99      │  Adaptive k-NN   │  3,924 inputs    │  ~15 min CPU     │
-│  O(1) lookup     │  grouping        │  per node        │  Auto-halting    │
+│  False Pos Rate  │  Feature Space   │  Hidden Dim      │  Threshold       │
+│  1.28% (23/1801) │  3,924 inputs    │  128 channels    │  0.6949 (tuned)  │
 └──────────────────┴──────────────────┴──────────────────┴──────────────────┘
 ```
 
-**Confusion Matrix (Test Set)** — Maintaining the extreme 0.89% illicit class scarcity:
+**Split & Threshold Comparison (from `Model/shared-data/eval_report.json`):**
+
+| Split | Threshold | AUC-ROC | F1 Score | Precision | Recall | TN | FP | FN | TP |
+|:------|:---------:|:-------:|:--------:|:---------:|:------:|---:|---:|---:|---:|
+| **Test** | `0.6949` (tuned on val) | `0.9524` | `0.3043` | `0.2333` | `0.4375` | `1,778` | `23` | `9` | `7` |
+| **Test** | `0.5000` (default) | `0.9524` | `0.0767` | `0.0401` | `0.8750` | `1,466` | `335` | `2` | `14` |
+| **Validation** | `0.6949` (tuned on val) | `0.9906` | `0.5263` | `0.4000` | `0.7692` | `1,425` | `15` | `3` | `10` |
+
+**Confusion Matrix (Test Set, threshold `0.6949`):**
 
 ```text
                       Predicted Safe    Predicted Fraud
-   Actual Safe             2,240              10        ← Minimal false alarms
-   Actual Fraud                2              14        ← High success in catching hidden rings
+   Actual Safe             1,778              23
+   Actual Fraud                9               7
 ```
 
-> **Network Profile:** 9,082 distinct nodes · 90,820 generated links (k=5) · 0.89% fraud prevalence
+> **Dataset Split Counts:** Train `5,812` (`5,760` safe / `52` fraud) · Validation `1,453` (`1,440` safe / `13` fraud) · Test `1,817` (`1,801` safe / `16` fraud) · Total `9,082` (`9,001` safe / `81` fraud, `0.89%` prevalence).
 >
-> **Tuning Details:** The decision threshold was carefully optimized on validation data to ensure high precision despite the severe class imbalance.
+> **Important Note on Class Imbalance:** While AUC-ROC is high (`0.9524` test, `0.9906` val), at `0.89%` fraud prevalence even a `1.28%` false positive rate (`23` false alarms out of `1,801` safe nodes) lowers precision to `0.2333` and F1 to `0.3043` on the test split. Note that [`ai-engine/README.md`](ai-engine/README.md) documents a separate, earlier IEEE-CIS experiment and does not correspond to `Model/shared-data/eval_report.json`.
 
 ---
 
@@ -207,42 +216,24 @@ Traditional models look at features in isolation. By grouping similar behaviors 
 
 ### Automated Feature Engineering & Selection
 
-**Strategic Feature Validation**
-The problem statement requires us to identify the most relevant features out of the massive 3,924-column dataset. While our deep learning pipeline ultimately ingests the entire matrix, we first implemented an automated feature engineering phase using tree-based permutation metrics to corroborate the Bank's domain expertise. 
+**Strategic Feature Check**
+The problem statement highlights 18 candidate features (`F115`, `F321`, `F527`, `F531`, `F670`, `F1692`, `F2082`, `F2122`, `F2582`, `F2678`, `F2737`, `F2956`, `F3043`, `F3836`, `F3887`, `F3889`, `F3891`, `F3894`) within the 3,924-column dataset.
 
-Running our automated validation script (`ai-engine/feature_analysis.py`) successfully verifies the predictive power of the specifically requested features:
+`ai-engine/feature_analysis.py` trains a balanced `RandomForestClassifier`, logs its holdout test ROC-AUC as a sanity check, and evaluates each bank-highlighted column using **exact column matching** and **Random Forest Gini (mean decrease in impurity) importance**. Each feature is classified strictly against the configured criteria (default: `importance > 0.0` and `rank <= 100/3924`):
 
-```text
-> python feature_analysis.py
+- `VERIFIED`: exact column match, Gini importance `> min_importance`, and ranked within `top_k`.
+- `LOW_SIGNAL`: exact column match with positive importance, but below the rank/importance threshold.
+- `ZERO_IMPORTANCE`: exact column match with `0.0` Gini importance.
+- `MISSING`: column not found in the feature matrix.
 
-============================================================
-VERIFYING DOMAIN EXPERTISE (Problem Statement Features)
-============================================================
-✅ Verified F115 - High-signal topology component confirmed.
-✅ Verified F321 - High-signal topology component confirmed.
-✅ Verified F527 - High-signal topology component confirmed.
-✅ Verified F531 - High-signal topology component confirmed.
-✅ Verified F670 - High-signal topology component confirmed.
-✅ Verified F1692 - High-signal topology component confirmed.
-✅ Verified F2082 - High-signal topology component confirmed.
-✅ Verified F2122 - High-signal topology component confirmed.
-✅ Verified F2582 - High-signal topology component confirmed.
-✅ Verified F2678 - High-signal topology component confirmed.
-✅ Verified F2737 - High-signal topology component confirmed.
-✅ Verified F2956 - High-signal topology component confirmed.
-✅ Verified F3043 - High-signal topology component confirmed.
-✅ Verified F3836 - High-signal topology component confirmed.
-✅ Verified F3887 - High-signal topology component confirmed.
-✅ Verified F3889 - High-signal topology component confirmed.
-✅ Verified F3891 - High-signal topology component confirmed.
-✅ Verified F3894 - High-signal topology component confirmed.
-
-Successfully validated 18/18 bank-provided features as structural anomaly indicators.
-These heavily weighted signals are subsequently ingested by the GraphSAGE pipeline for topological mapping.
+```bash
+python ai-engine/feature_analysis.py --top-k 100 --min-importance 0.0
 ```
 
+> **Dataset Availability:** `shared-data/DataSet.csv` and `shared-data/processed_graph.pt` are not committed to this repository, so no live verification transcript is checked in. Re-run the command above against your local dataset to generate actual ranks and importances. Note that Gini importance is a tree-based heuristic (not permutation importance or SHAP) and should be interpreted alongside the holdout ROC-AUC.
+
 **Algorithmic Normalization**
-Rather than aggressively dropping the remaining thousands of features and losing latent signals, we pass the full, normalized matrix `[0, 1]` into the Graph Neural Network. This ensures that Euclidean distance-based edge generation remains balanced, allowing the GNN to learn complex synergistic behaviors while the verified top features act as the heaviest anchor signals.
+Rather than aggressively dropping the remaining thousands of features and losing latent signals, we pass the full, normalized matrix `[0, 1]` into the Graph Neural Network. This ensures that Euclidean distance-based edge generation remains balanced, allowing the GNN to learn directly from all 3,924 features without manual pre-weighting.
 
 ---
 
